@@ -23,7 +23,7 @@ class StreamAdmin(admin.ModelAdmin):
     list_filter = ('status', 'loop_enabled', 'created_at')
     search_fields = ('title', 'user__username', 'youtube_account__channel_title')
     readonly_fields = ('id', 'created_at', 'updated_at', 'started_at', 'stopped_at')
-    filter_horizontal = ('media_files',)
+    filter_horizontal = ()
     inlines = [StreamLogInline]
     
     fieldsets = (

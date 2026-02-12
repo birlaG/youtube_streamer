@@ -1,4 +1,5 @@
 from django.db import models
+from django.db.models import DurationField, JSONField
 from django.contrib.auth.models import User
 from django.core.validators import MinValueValidator, MaxValueValidator, MinLengthValidator
 from django.core.exceptions import ValidationError
@@ -75,10 +76,22 @@ class MediaFile(BaseModel):
     def __str__(self):
         return self.title
 
+class Playlist(models.Model):
+    user = models.ForeignKey(User, on_delete=models.CASCADE)
+    playlist_id = models.CharField(max_length=255, unique=True)  # YouTube playlist ID
+    channel_id = models.CharField(max_length=255)
+    title = models.CharField(max_length=255)
+    video_count = models.IntegerField(default=0)
+    last_fetched = models.DateTimeField(auto_now=True)
+    total_duration = models.DurationField(null=True, blank=True)
+    
+    def __str__(self):
+        return f"{self.title} ({self.video_count} videos)"
 
 class Stream(BaseModel):
     STATUS_CHOICES = [
         ('idle', 'Idle'),
+        ('scheduled', 'Scheduled'),
         ('starting', 'Starting'),
         ('running', 'Running'),
         ('stopping', 'Stopping'),
@@ -114,12 +127,7 @@ class Stream(BaseModel):
         related_name='streams',
         blank=True
     )
-    status = models.CharField(
-        max_length=20,
-        choices=STATUS_CHOICES,
-        default='idle',
-        db_index=True
-    )
+    playlist = models.ForeignKey(Playlist, on_delete=models.SET_NULL, null=True, blank=True, related_name='streams')
     stream_key = models.CharField(max_length=255, blank=True)
     broadcast_id = models.CharField(max_length=255, blank=True)
     stream_url = models.URLField(blank=True)
@@ -128,9 +136,18 @@ class Stream(BaseModel):
     process_started_at = models.DateTimeField(null=True, blank=True)
     last_heartbeat = models.DateTimeField(null=True, blank=True)
     error_message = models.TextField(blank=True, max_length=1000)
+    scheduled_start_time = models.DateTimeField(null=True, blank=True, db_index=True, help_text='When the stream should automatically start')
     started_at = models.DateTimeField(null=True, blank=True)
     stopped_at = models.DateTimeField(null=True, blank=True)
-    
+    #playlist_id = models.CharField(max_length=255, null=True, blank=True)
+    playlist_videos = JSONField(default=list)
+    status = models.CharField(
+        max_length=10,
+        choices=STATUS_CHOICES,
+        default='idle',
+        db_index=True
+    )
+
     class Meta:
         verbose_name = 'Stream'
         verbose_name_plural = 'Streams'
@@ -142,7 +159,7 @@ class Stream(BaseModel):
             ),
             models.CheckConstraint(
                 check=models.Q(
-                    status__in=['idle', 'starting', 'running', 'stopping', 'stopped', 'error']
+                    status__in=['idle', 'scheduled', 'starting', 'running', 'stopping', 'stopped', 'error']
                 ),
                 name='valid_stream_status'
             ),
@@ -181,6 +198,11 @@ class Stream(BaseModel):
             return True
         except (ProcessLookupError, OSError):
             return False
+
+
+class StreamPlaylist(models.Model):
+    stream = models.ForeignKey(Stream, on_delete=models.CASCADE)
+    playlist = models.ForeignKey(Playlist, on_delete=models.CASCADE)
 
 
 class StreamLog(models.Model):

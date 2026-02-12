@@ -21,6 +21,13 @@ app.autodiscover_tasks()
 # Periodic tasks that run automatically
 
 app.conf.beat_schedule = {
+    # Check for scheduled streams EVERY 5 MINUTES
+    'start-scheduled-streams': {
+        'task': 'apps.streaming.tasks.start_scheduled_streams',
+        'schedule': crontab(minute='*/5'),  # Every 5 minutes
+        'options': {'queue': 'streaming'},
+    },
+    
     # Check stream health EVERY HOUR (at :00)
     'check-stream-health-hourly': {
         'task': 'apps.streaming.tasks.check_stream_health',

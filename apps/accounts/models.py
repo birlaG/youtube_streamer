@@ -1,6 +1,12 @@
 from django.db import models
 from django.contrib.auth.models import User
 from django.utils import timezone
+from django.conf import settings
+import logging
+from google.oauth2.credentials import Credentials
+from google.auth.transport.requests import Request
+import json
+logger = logging.getLogger(__name__)
 
 class UserProfile(models.Model):
     user = models.OneToOneField(User, on_delete=models.CASCADE, related_name='profile')
@@ -17,6 +23,7 @@ class UserProfile(models.Model):
 
 
 class YouTubeAccount(models.Model):
+    # ...existing fields...
     user = models.ForeignKey(User, on_delete=models.CASCADE, related_name='youtube_accounts')
     channel_id = models.CharField(max_length=255, unique=True)
     channel_title = models.CharField(max_length=255)
@@ -32,7 +39,34 @@ class YouTubeAccount(models.Model):
     
     def is_token_expired(self):
         return timezone.now() >= self.token_expiry
+
+    def get_credentials(self):
+        """Reconstruct OAuth credentials from stored tokens"""
+        if not self.access_token:
+            return None
+        
+        creds_data = {
+            'token': self.access_token,
+            'refresh_token': self.refresh_token,
+            'token_uri': 'https://oauth2.googleapis.com/token',
+            'client_id': settings.GOOGLE_CLIENT_ID,
+            'client_secret': settings.GOOGLE_CLIENT_SECRET,
     
+        }
+        
+        creds = Credentials.from_authorized_user_info(creds_data)
+        
+        # Refresh token if expired
+        if creds.expired and creds.refresh_token:
+            try:
+                creds.refresh(Request())
+                # Update stored token
+                self.access_token = creds.token
+                self.save(update_fields=['access_token'])
+            except Exception as e:
+                logger.error(f"Failed to refresh YouTube credentials: {e}")
+        
+        return creds
     class Meta:
         verbose_name = 'YouTube Account'
         verbose_name_plural = 'YouTube Accounts'

@@ -136,6 +136,175 @@ def download_files_parallel(media_files, stream_id):
     
     return file_paths
 
+def fetch_playlist_videos(playlist_id, youtube_service):
+    """Fetch video list from YouTube playlist"""
+    videos = []
+    next_page_token = None
+    
+    while True:
+        response = youtube_service.playlistItems().list(
+            part='snippet,contentDetails',
+            playlistId=playlist_id,
+            maxResults=50,
+            pageToken=next_page_token
+        ).execute()
+        
+        for item in response['items']:
+            video_id = item['contentDetails']['videoId']
+            videos.append({
+                'video_id': video_id,
+                'title': item['snippet']['title'],
+                'url': f"https://www.youtube.com/watch?v={video_id}"
+            })
+        
+        next_page_token = response.get('nextPageToken')
+        if not next_page_token:
+            break
+    
+    return videos
+
+def create_youtube_playlist_file(stream):
+    """Create FFmpeg playlist from Stream.playlist_videos by extracting actual video URLs"""
+    import subprocess
+    import json
+    
+    stream_dir = get_temp_dir_for_stream(stream.id)
+    concat_path = os.path.join(stream_dir, 'youtube_playlist.txt')
+    
+    logger.info(f"Creating playlist file for stream {stream.id}")
+    logger.info(f"Playlist videos: {stream.playlist_videos}")
+    
+    # Get playlist ID from your JSONField
+    playlist_data = stream.playlist_videos
+    if not playlist_data:
+        raise Exception("No playlist data - stream.playlist_videos is empty")
+    
+    # Handle both list and dict formats
+    if isinstance(playlist_data, list):
+        if not playlist_data[0].get('youtube_playlist_id'):
+            raise Exception(f"Invalid playlist data structure: {playlist_data}")
+        playlist_id = playlist_data[0]['youtube_playlist_id']
+    else:
+        raise Exception(f"Expected list but got {type(playlist_data).__name__}: {playlist_data}")
+    
+    logger.info(f"Fetching videos for playlist {playlist_id}")
+    
+    # Authenticate YouTube
+    yt_account = stream.youtube_account
+    if not yt_account:
+        raise Exception("No YouTube account associated with stream")
+        
+    credentials = Credentials(
+        token=yt_account.access_token,
+        refresh_token=yt_account.refresh_token,
+        token_uri='https://oauth2.googleapis.com/token',
+        client_id=settings.GOOGLE_CLIENT_ID,
+        client_secret=settings.GOOGLE_CLIENT_SECRET
+    )
+    
+    youtube = build('youtube', 'v3', credentials=credentials)
+    videos = fetch_playlist_videos(playlist_id, youtube)
+    
+    if not videos:
+        raise Exception("No videos found in playlist")
+    
+    logger.info(f"Fetched {len(videos)} videos from playlist")
+    
+    # Extract direct video URLs using yt-dlp
+    logger.info("Extracting direct video URLs with yt-dlp...")
+    video_urls = []
+    
+    for i, video in enumerate(videos[:50]):  # Limit to 50 videos
+        video_id = video['video_id']
+        video_url = f"https://www.youtube.com/watch?v={video_id}"
+        
+        try:
+            logger.info(f"Extracting URL for video {i+1}: {video['title']}")
+            
+            # Use yt-dlp to get direct streaming URL
+            cmd = [
+                'yt-dlp',
+                '-f', 'best[ext=mp4]',  # Get best quality MP4
+                '-g',  # Get URL only
+                '--no-warnings',
+                video_url
+            ]
+            
+            result = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=30
+            )
+            
+            if result.returncode == 0:
+                direct_url = result.stdout.strip().split('\n')[0]  # Get first/best URL
+                if direct_url:
+                    video_urls.append({
+                        'video_id': video_id,
+                        'title': video['title'],
+                        'url': direct_url
+                    })
+                    logger.info(f"✅ Extracted URL: {direct_url[:80]}...")
+                else:
+                    logger.warning(f"No URL returned for {video['title']}")
+            else:
+                logger.error(f"yt-dlp failed for {video['title']}: {result.stderr}")
+                # Fallback: try without format specification
+                try:
+                    cmd_fallback = ['yt-dlp', '-g', '--no-warnings', video_url]
+                    result = subprocess.run(cmd_fallback, capture_output=True, text=True, timeout=30)
+                    if result.returncode == 0:
+                        direct_url = result.stdout.strip().split('\n')[0]
+                        if direct_url:
+                            video_urls.append({
+                                'video_id': video_id,
+                                'title': video['title'],
+                                'url': direct_url
+                            })
+                            logger.info(f"✅ Fallback extracted URL: {direct_url[:80]}...")
+                except Exception as e:
+                    logger.error(f"Fallback failed: {e}")
+                    
+        except subprocess.TimeoutExpired:
+            logger.error(f"Timeout extracting URL for {video['title']}")
+        except Exception as e:
+            logger.error(f"Error extracting URL for {video['title']}: {e}")
+    
+    # If yt-dlp extraction failed, use YouTube URLs as fallback
+    if not video_urls:
+        logger.warning("⚠️ Direct URL extraction failed, using YouTube watch URLs as fallback")
+        video_urls = [{
+            'video_id': video['video_id'],
+            'title': video['title'],
+            'url': f"https://www.youtube.com/watch?v={video['video_id']}"
+        } for video in videos[:50]]
+    
+    logger.info(f"Successfully prepared {len(video_urls)} video URLs")
+    
+    # Store videos in stream for frontend
+    stream.playlist_videos = [{
+        'youtube_playlist_id': playlist_id,
+        'videos': video_urls,
+        'total_videos': len(video_urls),
+        'extracted': True
+    }]
+    stream.save()
+    logger.info(f"Updated stream with {len(video_urls)} extracted videos")
+    
+    # Create FFmpeg concat file with DIRECT VIDEO URLs
+    with open(concat_path, 'w') as f:
+        f.write("ffconcat version 1.0\n")
+        for i, video in enumerate(video_urls):
+            # Escape quotes and special characters in URL
+            escaped_url = video['url'].replace("'", "'\\''")
+            f.write(f"file '{escaped_url}'\n")
+            logger.debug(f"Added video {i+1}: {video['title']}")
+    
+    logger.info(f"Playlist file created: {concat_path} with {len(video_urls)} videos")
+    return concat_path
+
+
 
 def create_concat_file(media_files, file_paths, stream_id, loops=50):
     """Create FFmpeg concat demuxer file with proper escaping"""
@@ -168,6 +337,168 @@ def resolve_ffmpeg_binary():
             return path
     
     raise RuntimeError("FFmpeg not found. Install: apt install ffmpeg")
+
+
+# ============ YOUTUBE PLAYLIST DOWNLOADER ============
+
+def download_youtube_playlist_videos(stream, max_videos=50):
+    """
+    Download all videos from YouTube playlist and store as MediaFile objects
+    
+    Args:
+        stream: Stream object with playlist_videos
+        max_videos: Maximum videos to download (default 50)
+    
+    Returns:
+        List of created MediaFile objects
+    """
+    from apps.streaming.models import MediaFile
+    import mimetypes
+    
+    MediaFile = apps.get_model('streaming', 'MediaFile')
+    
+    # Get playlist data
+    playlist_data = stream.playlist_videos
+    if not playlist_data or not isinstance(playlist_data, list):
+        raise Exception("Invalid playlist_videos structure")
+    
+    playlist_info = playlist_data[0]
+    videos = playlist_info.get('videos', [])[:max_videos]
+    
+    if not videos:
+        raise Exception(f"No videos in playlist")
+    
+    logger.info(f"📥 Starting download of {len(videos)} videos from playlist")
+    
+    created_media_files = []
+    downloads_dir = get_temp_dir_for_stream(stream.id)
+    
+    for idx, video in enumerate(videos, 1):
+        try:
+            video_id = video['video_id']
+            video_title = video['title']
+            video_url = f"https://www.youtube.com/watch?v={video_id}"
+            
+            logger.info(f"[{idx}/{len(videos)}] Downloading: {video_title}")
+            
+            # Step 1: Extract direct video URL using yt-dlp
+            logger.debug(f"  Extracting stream URL with yt-dlp...")
+            cmd = [
+                'yt-dlp',
+                '-f', 'best[ext=mp4]',  # Best MP4 format
+                '-o', os.path.join(downloads_dir, f'video_{video_id}.mp4'),
+                '--quiet',
+                '--no-warnings',
+                '--progress',
+                video_url
+            ]
+            
+            result = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=600  # 10 minutes per video
+            )
+            
+            if result.returncode != 0:
+                logger.error(f"  ✗ Download failed: {result.stderr[:200]}")
+                continue
+            
+            # Step 2: Verify file was created
+            file_path = os.path.join(downloads_dir, f'video_{video_id}.mp4')
+            if not os.path.exists(file_path):
+                logger.error(f"  ✗ File not created at {file_path}")
+                continue
+            
+            file_size = os.path.getsize(file_path)
+            logger.info(f"  ✓ Downloaded: {file_size / (1024**2):.1f} MB")
+            
+            # Step 3: Get video duration using FFprobe
+            duration = get_video_duration(file_path)
+            logger.debug(f"  Duration: {duration:.1f} seconds")
+            
+            # Step 4: Create MediaFile object
+            logger.debug(f"  Creating MediaFile object...")
+            
+            with open(file_path, 'rb') as f:
+                from django.core.files.base import ContentFile
+                
+                media_file = MediaFile.objects.create(
+                    user=stream.user,
+                    title=video_title,
+                    media_type='video',
+                    mime_type='video/mp4',
+                    duration=duration,
+                    file_size=file_size,
+                    sequence=idx - 1
+                )
+                
+                # Upload file to storage
+                media_file.file.save(
+                    f'youtube_{video_id}.mp4',
+                    ContentFile(f.read()),
+                    save=True
+                )
+            
+            # Step 5: Attach to stream
+            stream.media_files.add(media_file)
+            created_media_files.append(media_file)
+            
+            logger.info(f"  ✅ Created MediaFile: {media_file.id}")
+            
+            # Clean up temporary file
+            try:
+                os.remove(file_path)
+            except:
+                pass
+            
+        except subprocess.TimeoutExpired:
+            logger.error(f"  ✗ Timeout downloading: {video_title}")
+            continue
+        except Exception as e:
+            logger.error(f"  ✗ Error: {e}")
+            continue
+    
+    logger.info(f"✅ Download complete: {len(created_media_files)}/{len(videos)} videos")
+    
+    # Update stream status
+    stream.playlist_videos = [{
+        'youtube_playlist_id': playlist_info.get('youtube_playlist_id'),
+        'original_videos': videos,
+        'downloaded_videos': len(created_media_files),
+        'media_file_ids': [mf.id for mf in created_media_files],
+        'status': 'downloaded'
+    }]
+    stream.save()
+    
+    return created_media_files
+
+
+def get_video_duration(file_path):
+    """Get video duration using FFprobe"""
+    try:
+        cmd = [
+            'ffprobe',
+            '-v', 'error',
+            '-show_entries', 'format=duration',
+            '-of', 'default=noprint_wrappers=1:nokey=1:noprint_names=1',
+            file_path
+        ]
+        
+        result = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=30
+        )
+        
+        if result.returncode == 0:
+            duration = float(result.stdout.strip())
+            return duration
+    except Exception as e:
+        logger.warning(f"Could not get duration: {e}")
+    
+    return 0.0
 
 
 # ============ STREAM MANAGER ============
@@ -215,8 +546,32 @@ class StreamManager:
             logger.error(f"YouTube auth failed: {e}")
             return False
     
+    def download_playlist_videos(self, max_videos=50) -> int:
+        """
+        Download all videos from YouTube playlist and store as MediaFile objects
+        
+        Returns:
+            Number of videos downloaded
+        """
+        try:
+            logger.info(f"🎬 Downloading playlist videos for stream {self.stream.id}...")
+            
+            if not self.stream.playlist_videos:
+                raise Exception("Stream has no playlist data")
+            
+            media_files = download_youtube_playlist_videos(self.stream, max_videos=max_videos)
+            
+            logger.info(f"✅ Successfully downloaded {len(media_files)} videos")
+            return len(media_files)
+            
+        except Exception as e:
+            logger.error(f"Playlist download failed: {e}", exc_info=True)
+            raise
+    
     def create_broadcast(self) -> Optional[str]:
         """Create YouTube live broadcast with thumbnail"""
+        logger.info(f"🔍 Creating broadcast for stream {self.stream.id}")
+        logger.info(f"🔍 Stream URL before: {self.stream.stream_url}")
         try:
             if not self.youtube and not self.authenticate_youtube():
                 return None
@@ -233,7 +588,7 @@ class StreamManager:
                     'selfDeclaredMadeForKids': False
                 },
                 'contentDetails': {
-                    'enableAutoStart': False,  # Changed to False for manual control
+                    'enableAutoStart': True,   # ✅ Auto-start when stream ready
                     'enableAutoStop': True,    # Auto-stop after encoder stops
                     'enableDvr': True,
                     'recordFromStart': True,
@@ -351,6 +706,186 @@ class StreamManager:
         return False
     
     def start_ffmpeg_stream(self):
+        """Start FFmpeg streaming - handles both local media and YouTube playlists"""
+
+        try:
+            # DETECT STREAM TYPE
+            has_local_media = self.stream.media_files.exists()
+            has_youtube_playlist = bool(self.stream.playlist_videos)
+            
+            logger.info(f"📊 Stream type detection - Local media: {has_local_media}, YouTube playlist: {has_youtube_playlist}")
+            
+            if has_local_media:
+                # 🎥 PATH 1: STREAM LOCAL MEDIA FILES
+                logger.info(f"🎬 Starting stream with LOCAL MEDIA files ({self.stream.media_files.count()} files)")
+                return self._start_local_media_stream()
+            
+            elif has_youtube_playlist:
+                # 📺 PATH 2: STREAM YOUTUBE PLAYLIST
+                logger.info("📺 Starting stream with YOUTUBE PLAYLIST")
+                return self._start_youtube_playlist_stream()
+            
+            else:
+                raise Exception("Stream has no media files or YouTube playlist attached")
+        
+        except Exception as e:
+            logger.error(f"FFmpeg start failed: {e}", exc_info=True)
+            self._set_error(str(e))
+            return None
+    
+    def _start_local_media_stream(self):
+        """Start streaming with local media files"""
+        try:
+            media_files = list(self.stream.media_files.all())
+            if not media_files:
+                raise Exception("No media files found")
+            
+            logger.info(f"⬇️ Downloading {len(media_files)} media files...")
+            file_paths = download_files_parallel(media_files, self.stream.id)
+            logger.info(f"✅ Downloaded {len(file_paths)} files")
+            
+            # Create concat file with local paths
+            concat_path = create_concat_file(media_files, file_paths, self.stream.id, loops=50)
+            logger.info(f"✅ Concat file created: {concat_path}")
+            
+            # Verify concat file
+            self._verify_concat_file(concat_path)
+            
+            # Build FFmpeg command for local media
+            ffmpeg_cmd = self._build_youtube_ffmpeg_command(concat_path)
+            logger.info(f"FFmpeg command built with {len(ffmpeg_cmd)} arguments")
+            
+            # Spawn FFmpeg process
+            logger.info("🚀 Spawning FFmpeg process...")
+            self.ffmpeg_process = self._spawn_ffmpeg(ffmpeg_cmd)
+            
+            if not self.ffmpeg_process:
+                raise Exception("FFmpeg process failed to spawn")
+            
+            logger.info(f"✅ FFmpeg spawned with PID: {self.ffmpeg_process.pid}")
+            
+            # Update stream status
+            self.stream.status = 'running'
+            self.stream.process_id = self.ffmpeg_process.pid
+            self.stream.started_at = datetime.now()
+            self.stream.process_started_at = datetime.now()
+            self.stream.error_message = ''
+            self.stream.save()
+            
+            logger.info(f"✅ LOCAL MEDIA STREAM STARTED - PID: {self.ffmpeg_process.pid}, URL: {self.stream.stream_url[:60]}...")
+            return self.ffmpeg_process.pid
+        
+        except Exception as e:
+            logger.error(f"Local media stream failed: {e}", exc_info=True)
+            raise
+    
+    def _start_youtube_playlist_stream(self):
+        """Start streaming with YouTube playlist - DOWNLOADS VIDEOS FIRST"""
+        try:
+            # NEW: Check if videos are already downloaded to storage
+            has_downloaded_media = self.stream.media_files.exists()
+            
+            if has_downloaded_media:
+                # Videos already downloaded, stream from storage
+                logger.info(f"📁 Videos already downloaded ({self.stream.media_files.count()} files)")
+                logger.info("Switching to local media stream mode...")
+                return self._start_local_media_stream()
+            
+            # NEW: Download all playlist videos to storage first
+            logger.info("📥 Downloading playlist videos to storage...")
+            
+            try:
+                media_files = download_youtube_playlist_videos(self.stream, max_videos=50)
+                
+                if not media_files:
+                    raise Exception("Failed to download any videos from playlist")
+                
+                logger.info(f"✅ Downloaded {len(media_files)} videos to storage")
+                
+                # Now stream from the downloaded files
+                logger.info("📁 Switching to local media stream mode...")
+                return self._start_local_media_stream()
+                
+            except Exception as download_error:
+                logger.error(f"Download failed: {download_error}")
+                logger.warning("⚠️ Falling back to direct YouTube streaming (less reliable)...")
+                
+                # FALLBACK: Try direct YouTube URL streaming (original method)
+                return self._start_youtube_url_stream()
+        
+        except Exception as e:
+            logger.error(f"YouTube playlist stream failed: {e}", exc_info=True)
+            raise
+    
+    def _start_youtube_url_stream(self):
+        """Fallback: Stream directly from YouTube URLs (less reliable)"""
+        try:
+            logger.warning("⚠️ Using fallback YouTube URL streaming (not recommended)")
+            
+            # 1. Create video playlist file
+            logger.info(f"Creating YouTube playlist file for stream {self.stream.id}...")
+            concat_path = create_youtube_playlist_file(self.stream)
+            logger.info(f"✅ Playlist file created: {concat_path}")
+            
+            # 2. Verify concat file contents
+            self._verify_concat_file(concat_path)
+        
+            # 3. Build FFmpeg command
+            logger.info("Building FFmpeg command...")
+            ffmpeg_cmd = self._build_youtube_ffmpeg_command(concat_path)
+            logger.info(f"FFmpeg command built with {len(ffmpeg_cmd)} arguments")
+            for i, arg in enumerate(ffmpeg_cmd):
+                if 'http' in str(arg).lower() or 'youtube' in str(arg).lower() or '.txt' in str(arg).lower():
+                    logger.info(f"  Arg {i}: {str(arg)[:100]}")
+        
+            # 4. Spawn FFmpeg process
+            logger.info("🚀 Spawning FFmpeg process...")
+            self.ffmpeg_process = self._spawn_ffmpeg(ffmpeg_cmd)
+            
+            if not self.ffmpeg_process:
+                raise Exception("FFmpeg process failed to spawn")
+            
+            logger.info(f"FFmpeg spawned with PID: {self.ffmpeg_process.pid}")
+        
+            # 5. Update stream status
+            self.stream.status = 'running'
+            self.stream.process_id = self.ffmpeg_process.pid
+            self.stream.started_at = datetime.now()
+            self.stream.process_started_at = datetime.now()
+            self.stream.error_message = ''
+            self.stream.save()
+        
+            logger.info(f"✅ YOUTUBE URL STREAM STARTED - PID: {self.ffmpeg_process.pid}, URL: {self.stream.stream_url[:60]}...")
+            return self.ffmpeg_process.pid
+        
+        except Exception as e:
+            logger.error(f"YouTube URL stream failed: {e}", exc_info=True)
+            raise
+
+    
+    def _verify_concat_file(self, concat_path: str):
+        """Verify concat file has valid URLs"""
+        try:
+            with open(concat_path, 'r') as f:
+                content = f.read()
+            
+            logger.info(f"Concat file size: {len(content)} bytes")
+            logger.info(f"Concat file first 200 chars:\\n{content[:200]}")
+            
+            # Count URLs
+            url_count = content.count('http')
+            logger.info(f"Found {url_count} HTTP URLs in concat file")
+            
+            if url_count == 0:
+                logger.warning("⚠️ No HTTP URLs found in concat file!")
+            else:
+                logger.info(f"✅ Concat file has {url_count} video URLs ready")
+                
+        except Exception as e:
+            logger.error(f"Failed to verify concat file: {e}")
+        
+    '''
+    def start_ffmpeg_stream(self):
         """Start FFmpeg streaming - MAIN METHOD"""
         try:
             media_files = list(self.stream.media_files.all())
@@ -395,7 +930,67 @@ class StreamManager:
             self._set_error(str(e))
             self._cleanup_temp_files()
             return None
+    '''
     
+
+    def _build_youtube_ffmpeg_command(self, concat_path: str) -> list:
+        """Build FFmpeg command for YouTube streaming with proper network handling"""
+        logger.info(f"🔍 FFmpeg using concat: {concat_path}")
+        logger.info(f"🔍 File exists: {os.path.exists(concat_path)}")
+        
+        ffmpeg_bin = resolve_ffmpeg_binary()
+    
+        return [
+            ffmpeg_bin,
+            # Input reading with native frame rate
+            '-re',
+            
+            # Input options for better URL handling
+            '-connection_timeout', '5000000',  # 5 seconds timeout for connection
+            '-socket_timeout', '5000000',      # 5 seconds timeout for socket
+            '-http_persistent', '0',           # Don't persist HTTP connections
+            '-reconnect', '1',                 # Reconnect on network failure
+            '-reconnect_streamed', '1',        # Reconnect for streamed content
+            '-reconnect_delay_max', '5',       # Max 5s delay between reconnections
+            '-rtbufsize', '50M',               # Larger buffer for streaming
+            
+            # Logging
+            '-loglevel', 'info',
+            
+            # Input concat file
+            '-f', 'concat',
+            '-safe', '0',
+            '-i', concat_path,
+            
+            # Video encoding
+            '-c:v', 'libx264',
+            '-preset', 'fast',               # Fast encoding for real-time streaming
+            '-profile:v', 'main',
+            '-level', '4.1',
+            '-b:v', '2500k',                 # 2.5 Mbps video bitrate
+            '-maxrate', '3500k',
+            '-bufsize', '7000k',
+            '-g', '60',                      # Keyframe every 2 seconds (60 frames at 30fps)
+            '-keyint_min', '60',
+            '-pix_fmt', 'yuv420p',
+            '-thread_queue_size', '512',    # Larger queue for network streams
+            
+            # Audio encoding
+            '-c:a', 'aac',
+            '-b:a', '128k',
+            '-ar', '44100',
+            '-ac', '2',
+            
+            # Output to YouTube RTMP with FLV format
+            '-f', 'flv',
+            '-flvflags', 'no_duration_filesize',
+            
+            # Output URL
+            self.stream.stream_url
+        ]
+    
+    
+    '''
     def _build_ffmpeg_command(self, concat_path: str) -> list:
         """Build production-grade FFmpeg command"""
         ffmpeg_bin = resolve_ffmpeg_binary()
@@ -440,6 +1035,7 @@ class StreamManager:
             # Output URL
             self.stream.stream_url
         ]
+    '''
     
     def _spawn_ffmpeg(self, cmd: list) -> subprocess.Popen:
         """Spawn FFmpeg process"""

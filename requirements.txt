@@ -21,4 +21,8 @@ django-filter
 django-redis 
 boto3 
 django-storages
-
+django-ratelimit
+python-magic
+whitenoise==6.5.0
+python-magic==0.4.27   
+yt-dlp

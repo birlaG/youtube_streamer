@@ -755,55 +755,46 @@
             </select>
           </div>
 
-          <!-- Media Files Selection -->
-          <div class="form-section">
-            <label class="form-label">
-              <i class="bi bi-collection-play"></i> Media Files
-              <span class="required">*</span>
-              <span class="form-help-text">Select one or more files to stream (in order)</span>
-            </label>
+          <!-- YouTube Playlist Selection (NEW - REPLACE Media Files section) -->
+<div class="form-section">
+  <label class="form-label">
+    <i class="bi bi-list-ul"></i> YouTube Playlist
+    <span class="required">*</span>
+    <span class="form-help-text">Select a playlist from your connected YouTube channel</span>
+  </label>
 
-            {% if media_files %}
-              <div class="media-list">
-                {% for media in media_files %}
-                  <div class="media-item">
-                    <input
-                      type="checkbox"
-                      name="media_files"
-                      value="{{ media.id }}"
-                      id="media_{{ media.id }}"
-                      class="media-checkbox"
-                    >
+  <!-- Playlist Dropdown -->
+  <select name="playlist_id" id="playlistSelect" class="form-select" required>
+    <option value="">Loading your playlists...</option>
+  </select>
 
-                    {% if media.thumbnail %}
-                      <img src="{{ media.thumbnail.url }}" alt="{{ media.title }}" class="media-thumbnail">
-                    {% else %}
-                      <div class="media-placeholder">
-                        <i class="bi bi-film"></i>
-                      </div>
-                    {% endif %}
+  <!-- Load Videos Button -->
+  <button type="button" id="loadVideosBtn" class="btn-action btn-primary" style="margin-top: 1rem; width: 100%;">
+    <i class="bi bi-play-circle"></i> Load Playlist Videos
+  </button>
 
-                    <div class="media-info">
-                      <p class="media-title">{{ media.title }}</p>
-                      <p class="media-meta">
-                        {{ media.media_type|title }}
-                        {% if media.duration %} • {{ media.duration|floatformat:0 }}s{% endif %}
-                        • {{ media.file_size|filesizeformat }}
-                      </p>
-                    </div>
-                  </div>
-                {% endfor %}
-              </div>
-            {% else %}
-              <div class="empty-state">
-                <i class="empty-state-icon bi bi-inbox"></i>
-                <p class="empty-state-text">No media files available</p>
-                <a href="{% url 'media_upload' %}" class="btn-empty-state">
-                  <i class="bi bi-plus-circle"></i> Upload Media Files
-                </a>
-              </div>
-            {% endif %}
-          </div>
+  <!-- Playlist Preview -->
+  <div id="playlistPreview" class="media-list" style="display: none; margin-top: 1rem;">
+    <div id="videoList" style="padding: 1rem;">
+      <!-- Videos will load here -->
+    </div>
+    <div id="playlistStats" style="padding: 1rem; border-top: 1px solid var(--border-color);">
+      <strong id="totalVideos">0</strong> videos • 
+      <span id="totalDuration">0:00</span> total length
+    </div>
+  </div>
+
+  <!-- Empty State -->
+  <div id="noPlaylists" class="empty-state" style="display: none;">
+    <i class="empty-state-icon bi bi-music-note-list"></i>
+    <p class="empty-state-text">No playlists found</p>
+    <p style="color: var(--text-secondary); font-size: 0.9rem; margin-top: 0.5rem;">
+      Make sure your YouTube account is connected and has playlists.
+    </p>
+  </div>
+</div>
+
+
 
           <!-- Loop Settings -->
           <div class="form-section">
@@ -823,13 +814,13 @@
 
           <!-- Form Actions -->
           <div class="form-actions">
-            <a href="{% url 'stream_list' %}" class="btn-action btn-cancel">
-              <i class="bi bi-arrow-left"></i> Cancel
-            </a>
-            <button type="submit" class="btn-action btn-primary" id="submitBtn" {% if not media_files %}disabled{% endif %}>
-              <i class="bi bi-plus-circle"></i> <span>Create Stream</span>
-            </button>
-          </div>
+  <a href="{% url 'stream_list' %}" class="btn-action btn-cancel">
+    <i class="bi bi-arrow-left"></i> Cancel
+  </a>
+  <button type="submit" class="btn-action btn-primary" id="submitBtn">
+    <i class="bi bi-plus-circle"></i> <span>Create Stream</span>
+  </button>
+</div>
         </form>
       </div>
     </div>
@@ -840,99 +831,179 @@
         <i class="bi bi-lightbulb"></i> Setup Guide
       </div>
       <div class="info-box-content">
-        <ul>
-          <li>Upload a custom thumbnail to make your stream more attractive (optional)</li>
-          <li>Stream title is required and will appear on YouTube (1-100 characters)</li>
-          <li>Select media files in the order you want them to play</li>
-          <li>Enable Loop to restart playback after all files finish</li>
-          <li>After creation, use "Start Stream" button to go live</li>
-          <li>Recommended thumbnail size: 1280x720 pixels (16:9 aspect ratio)</li>
-        </ul>
-      </div>
+  <ul>
+    <li>Connect your YouTube account to see available playlists</li>
+    <li>Select a playlist → click "Load Playlist Videos" to preview</li>
+    <li>Stream will automatically loop through all videos continuously</li>
+    <li>Upload thumbnail (optional) for better YouTube appearance</li>
+    <li>Click "Create Stream" → then "Start Stream" to go live</li>
+  </ul>
+</div>
     </div>
   </div>
 </div>
 
 <!-- Form Scripts -->
+<!-- NEW JavaScript for Playlist -->
 <script>
-  const thumbnailInput = document.getElementById('thumbnail');
-  const dropZoneThumbnail = document.getElementById('dropZoneThumbnail');
-  const form = document.querySelector('form');
-  const submitBtn = document.getElementById('submitBtn');
+const playlistSelect = document.getElementById('playlistSelect');
+const loadVideosBtn = document.getElementById('loadVideosBtn');
+const playlistPreview = document.getElementById('playlistPreview');
+const videoList = document.getElementById('videoList');
+const playlistStats = document.getElementById('playlistStats');
+const totalVideosEl = document.getElementById('totalVideos');
+const totalDurationEl = document.getElementById('totalDuration');
+const noPlaylists = document.getElementById('noPlaylists');
+const submitBtn = document.getElementById('submitBtn');
 
-  // Prevent default drag behaviors
-  ['dragenter', 'dragover', 'dragleave', 'drop'].forEach(eventName => {
-    dropZoneThumbnail.addEventListener(eventName, preventDefaults, false);
-  });
+// Load playlists on page load
+document.addEventListener('DOMContentLoaded', loadPlaylists);
+// include in your frontend where you call the API
+fetch('/streaming/streams/api/playlists/', {
+    method: 'GET',
+    credentials: 'same-origin', // or 'include' if cross-origin
+    headers: { 'Accept': 'application/json' }
+})
+.then(r => {
+    if (!r.ok) throw new Error(`${r.status} ${r.statusText}`);
+    return r.json();
+})
+.then(data => console.log('playlists', data))
+.catch(err => console.error('playlist fetch error', err));
 
-  function preventDefaults(e) {
-    e.preventDefault();
-    e.stopPropagation();
+async function loadPlaylists() {
+  try {
+    playlistSelect.innerHTML = '<option value="">Loading playlists...</option>';
+    
+    const response = await fetch('/streaming/streams/api/playlists/');
+    const data = await response.json();
+    
+    if (data.playlists && data.playlists.length > 0) {
+      playlistSelect.innerHTML = '<option value="">Select a playlist...</option>';
+      data.playlists.forEach(playlist => {
+        const option = new Option(
+          `${playlist.title} (${playlist.video_count} videos)`,
+          playlist.id
+        );
+        playlistSelect.appendChild(option);
+      });
+    } else {
+      playlistSelect.innerHTML = '<option value="">No playlists found</option>';
+      noPlaylists.style.display = 'block';
+      loadVideosBtn.disabled = true;
+    }
+  } catch (error) {
+    console.error('Failed to load playlists:', error);
+    playlistSelect.innerHTML = '<option value="">Error loading playlists</option>';
+  }
+}
+
+loadVideosBtn.addEventListener('click', async () => {
+  const playlistId = playlistSelect.value;
+  if (!playlistId) {
+    alert('Please select a playlist first');
+    return;
   }
 
-  // Highlight drop zone
-  ['dragenter', 'dragover'].forEach(eventName => {
-    dropZoneThumbnail.addEventListener(eventName, () => {
-      dropZoneThumbnail.classList.add('active');
-    }, false);
-  });
-
-  ['dragleave', 'drop'].forEach(eventName => {
-    dropZoneThumbnail.addEventListener(eventName, () => {
-      dropZoneThumbnail.classList.remove('active');
-    }, false);
-  });
-
-  // Handle drop
-  dropZoneThumbnail.addEventListener('drop', (e) => {
-    const dt = e.dataTransfer;
-    const files = dt.files;
-    const imageFiles = Array.from(files).filter(file => file.type.startsWith('image/'));
-    if (imageFiles.length > 0) {
-      thumbnailInput.files = new DataTransfer().items.add(imageFiles[0]).files;
-      previewThumbnail();
+  try {
+    loadVideosBtn.disabled = true;
+    loadVideosBtn.innerHTML = '<span class="loading-spinner"></span> Loading videos...';
+    
+    const response = await fetch(`streaming/streams/api/playlist/${playlistId}/videos/`);
+    const data = await response.json();
+    
+    if (data.videos && data.videos.length > 0) {
+      displayPlaylistVideos(data.videos);
+      playlistPreview.style.display = 'block';
+      noPlaylists.style.display = 'none';
+      submitBtn.disabled = false;
+    } else {
+      videoList.innerHTML = '<p style="text-align: center; color: var(--text-secondary);">No videos in this playlist</p>';
     }
+  } catch (error) {
+    console.error('Failed to load videos:', error);
+    videoList.innerHTML = '<p style="text-align: center; color: var(--danger-color);">Failed to load playlist videos</p>';
+  } finally {
+    loadVideosBtn.disabled = false;
+    loadVideosBtn.innerHTML = '<i class="bi bi-play-circle"></i> Load Playlist Videos';
+  }
+});
+
+function displayPlaylistVideos(videos) {
+  videoList.innerHTML = videos.map(video => `
+    <div class="media-item" style="border-bottom: 1px solid var(--border-color);">
+      <img src="${video.thumbnail}" alt="${video.title}" class="media-thumbnail" style="width: 70px; height: 50px;">
+      <div class="media-info" style="margin-left: 1rem;">
+        <p class="media-title">${video.title}</p>
+        <p class="media-meta">YouTube Video • ${video.video_id}</p>
+      </div>
+    </div>
+  `).join('');
+  
+  // Update stats (simplified)
+  totalVideosEl.textContent = videos.length;
+  totalDurationEl.textContent = 'Calculating...'; // Add duration calculation later
+}
+
+// Thumbnail handling (KEEP existing)
+const thumbnailInput = document.getElementById('thumbnail');
+const dropZoneThumbnail = document.getElementById('dropZoneThumbnail');
+
+['dragenter', 'dragover', 'dragleave', 'drop'].forEach(eventName => {
+  dropZoneThumbnail.addEventListener(eventName, preventDefaults, false);
+});
+
+function preventDefaults(e) {
+  e.preventDefault();
+  e.stopPropagation();
+}
+
+['dragenter', 'dragover'].forEach(eventName => {
+  dropZoneThumbnail.addEventListener(eventName, () => {
+    dropZoneThumbnail.classList.add('active');
   }, false);
+});
 
-  thumbnailInput.addEventListener('change', previewThumbnail);
+['dragleave', 'drop'].forEach(eventName => {
+  dropZoneThumbnail.addEventListener(eventName, () => {
+    dropZoneThumbnail.classList.remove('active');
+  }, false);
+});
 
-  function previewThumbnail() {
-    const file = thumbnailInput.files[0];
-    if (file) {
-      if (file.size > 2 * 1024 * 1024) {
-        alert('Thumbnail file must be less than 2MB');
-        thumbnailInput.value = '';
-        return;
-      }
-
-      const reader = new FileReader();
-      reader.onload = (e) => {
-        document.getElementById('thumbnailImg').src = e.target.result;
-        document.getElementById('thumbnailPreview').style.display = 'block';
-      };
-      reader.readAsDataURL(file);
-    }
+dropZoneThumbnail.addEventListener('drop', (e) => {
+  const dt = e.dataTransfer;
+  const files = dt.files;
+  const imageFiles = Array.from(files).filter(file => file.type.startsWith('image/'));
+  if (imageFiles.length > 0) {
+    thumbnailInput.files = new DataTransfer().items.add(imageFiles[0]).files;
+    previewThumbnail();
   }
+});
 
-  function removeThumbnail() {
-    thumbnailInput.value = '';
-    document.getElementById('thumbnailPreview').style.display = 'none';
-  }
+thumbnailInput.addEventListener('change', previewThumbnail);
 
-  // Form submission
-  form.addEventListener('submit', (e) => {
-    const checkboxes = document.querySelectorAll('input[name="media_files"]');
-    const isAnyChecked = Array.from(checkboxes).some(cb => cb.checked);
-
-    if (!isAnyChecked) {
-      e.preventDefault();
-      alert('Please select at least one media file');
+function previewThumbnail() {
+  const file = thumbnailInput.files[0];
+  if (file) {
+    if (file.size > 2 * 1024 * 1024) {
+      alert('Thumbnail file must be less than 2MB');
+      thumbnailInput.value = '';
       return;
     }
+    const reader = new FileReader();
+    reader.onload = (e) => {
+      document.getElementById('thumbnailImg').src = e.target.result;
+      document.getElementById('thumbnailPreview').style.display = 'block';
+    };
+    reader.readAsDataURL(file);
+  }
+}
 
-    submitBtn.disabled = true;
-    submitBtn.innerHTML = '<span class="loading-spinner"></span> <span>Creating...</span>';
-  });
+function removeThumbnail() {
+  thumbnailInput.value = '';
+  document.getElementById('thumbnailPreview').style.display = 'none';
+}
 </script>
+
 
 {% endblock %}
