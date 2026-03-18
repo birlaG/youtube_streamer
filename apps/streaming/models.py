@@ -139,6 +139,16 @@ class Stream(BaseModel):
     scheduled_start_time = models.DateTimeField(null=True, blank=True, db_index=True, help_text='When the stream should automatically start')
     started_at = models.DateTimeField(null=True, blank=True)
     stopped_at = models.DateTimeField(null=True, blank=True)
+    # In Stream class, add/enhance:
+    direct_stream = models.BooleanField(default=False, help_text="Stream directly without download")
+    channel_id = models.CharField(max_length=255, null=True, blank=True)  # For channel selection
+
+    # Update clean() to validate:
+    def clean(self):
+        if self.direct_stream and not self.playlist:
+            raise ValidationError("Direct stream requires playlist selection")
+        super().clean()
+
     #playlist_id = models.CharField(max_length=255, null=True, blank=True)
     playlist_videos = JSONField(default=list)
     status = models.CharField(
