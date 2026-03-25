@@ -14,6 +14,7 @@ from django.conf import settings
 from django.core.cache import cache
 from datetime import datetime, timedelta
 import os
+import json
 import subprocess
 import magic
 import logging
@@ -24,14 +25,12 @@ from apps.accounts.models import YouTubeAccount
 from apps.payments.models import Subscription
 from .stream_manager import StreamManager, get_temp_dir_for_stream
 from google.auth.transport.requests import Request
-from .stream_manager import StreamManager
 
 logger = logging.getLogger(__name__)
 
 # ============ HELPERS ============
 
 def get_user_storage_usage(user) -> int:
-    """Calculate total storage used by user in bytes"""
     return sum(
         media.file_size for media in MediaFile.objects.filter(user=user)
         if media.file_size
@@ -39,27 +38,19 @@ def get_user_storage_usage(user) -> int:
 
 
 def has_storage_available(user, file_size: int) -> Tuple[bool, int, int]:
-    """Check if user has storage available for new file"""
     subscription = Subscription.objects.filter(
-        user=user,
-        is_active=True,
-        status='active'
+        user=user, is_active=True, status='active'
     ).first()
-
     if not subscription:
         return False, 0, 0
-
     current_usage = get_user_storage_usage(user)
     available_storage = subscription.storage_limit - current_usage
-
     if file_size > available_storage:
         return False, current_usage, subscription.storage_limit
-
     return True, current_usage, subscription.storage_limit
 
 
 def format_bytes(bytes_size: int) -> str:
-    """Convert bytes to human readable format"""
     for unit in ['B', 'KB', 'MB', 'GB']:
         if bytes_size < 1024:
             return f"{bytes_size:.2f} {unit}"
@@ -68,32 +59,25 @@ def format_bytes(bytes_size: int) -> str:
 
 
 def validate_file_upload(uploaded_file):
-    """Validate file content (not just extension)"""
     ALLOWED_TYPES = {
         'video/mp4': ['mp4'],
         'video/quicktime': ['mov'],
         'audio/mpeg': ['mp3'],
         'audio/wav': ['wav'],
     }
-    
     try:
         mime = magic.Magic(mime=True)
         file_mime = mime.from_buffer(uploaded_file.read(4096))
         uploaded_file.seek(0)
-        
         if file_mime not in ALLOWED_TYPES:
             raise Exception(f'Invalid file type: {file_mime}')
-        
         ext = uploaded_file.name.split('.')[-1].lower()
         if ext not in ALLOWED_TYPES[file_mime]:
             raise Exception(f'Extension .{ext} does not match {file_mime}')
-        
         if uploaded_file.size > 5 * 1024**3:
             raise Exception('File too large (max 5GB)')
-        
         if uploaded_file.size < 1024:
             raise Exception('File too small (min 1KB)')
-        
         return True
     except Exception as e:
         raise Exception(f'File validation failed: {str(e)}')
@@ -105,19 +89,13 @@ def validate_file_upload(uploaded_file):
 @require_POST
 @csrf_protect
 def media_reorder_view(request):
-    """Reorder media files"""
     try:
         data = json.loads(request.body)
         order = data.get('order', [])
-        
         for item in order:
-            media_id = item['id']
-            sequence = item['sequence']
             MediaFile.objects.filter(
-                id=media_id,
-                user=request.user
-            ).update(sequence=sequence)
-        
+                id=item['id'], user=request.user
+            ).update(sequence=item['sequence'])
         return JsonResponse({'status': 'success'})
     except Exception as e:
         logger.error(f"Reorder failed: {e}")
@@ -126,7 +104,6 @@ def media_reorder_view(request):
 
 @login_required
 def connect_youtube(request):
-    """Initiate YouTube OAuth flow"""
     flow = Flow.from_client_config(
         {
             "web": {
@@ -140,30 +117,25 @@ def connect_youtube(request):
         scopes=settings.GOOGLE_SCOPES,
         redirect_uri=settings.GOOGLE_REDIRECT_URI
     )
-
     authorization_url, state = flow.authorization_url(
         access_type='offline',
         include_granted_scopes='true',
         prompt='consent'
     )
-
     request.session['oauth_state'] = state
     return redirect(authorization_url)
 
 
 @login_required
 def oauth_callback(request):
-    """Handle YouTube OAuth callback with CSRF validation"""
     try:
-        # VALIDATE CSRF
         url_state = request.GET.get('state')
         session_state = request.session.get('oauth_state')
-        
         if not url_state or url_state != session_state:
             logger.warning(f"OAuth CSRF detected for user {request.user.id}")
             messages.error(request, 'OAuth validation failed')
             return redirect('dashboard')
-        
+
         flow = Flow.from_client_config(
             {
                 "web": {
@@ -178,22 +150,19 @@ def oauth_callback(request):
             state=url_state,
             redirect_uri=settings.GOOGLE_REDIRECT_URI
         )
-
         flow.fetch_token(authorization_response=request.build_absolute_uri())
         credentials = flow.credentials
 
         youtube = build('youtube', 'v3', credentials=credentials)
         channel_response = youtube.channels().list(
-            part='snippet,contentDetails',
-            mine=True
+            part='snippet,contentDetails', mine=True
         ).execute()
 
         if channel_response['items']:
             channel = channel_response['items'][0]
             channel_id = channel['id']
             channel_title = channel['snippet']['title']
-            
-            youtube_account, created = YouTubeAccount.objects.update_or_create(
+            YouTubeAccount.objects.update_or_create(
                 user=request.user,
                 channel_id=channel_id,
                 defaults={
@@ -204,102 +173,27 @@ def oauth_callback(request):
                     'is_active': True
                 }
             )
-            
-            logger.warning(f'OAuth_ACCOUNT_CONNECTED',
-                extra={'user_id': request.user.id, 'channel_id': channel_id}
-            )
+            logger.info(f'YouTube connected: {channel_id} user={request.user.id}')
             messages.success(request, f'Connected: {channel_title}')
         else:
             messages.error(request, 'No YouTube channel found')
-            
+
     except Exception as e:
         logger.error(f"OAuth callback failed: {e}")
         messages.error(request, 'Connection failed')
-    
     finally:
         request.session.pop('oauth_state', None)
-    
+
     return redirect('dashboard')
 
-def create_youtube_playlist_file(stream):
-    """✅ WORKING: Use yt-dlp to download first video for testing"""
-    stream_dir = get_temp_dir_for_stream(stream.id)
-    os.makedirs(stream_dir, exist_ok=True)
-    
-    # Get first video ID from playlist
-    playlist_data = stream.playlist_videos[0]
-    playlist_id = playlist_data['youtube_playlist_id']
-    
-    print(f"🔍 Processing playlist: {playlist_id}")
-    
-    # STEP 1: Get first video URL with yt-dlp
-    cmd = [
-        'yt-dlp', 
-        '--playlist-items', '1',  # ONLY FIRST VIDEO
-        '--get-url',
-        f'https://www.youtube.com/playlist?list={playlist_id}'
-    ]
-    
-    result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
-    print(f"yt-dlp stdout: {result.stdout}")
-    print(f"yt-dlp stderr: {result.stderr}")
-    
-    if result.returncode != 0 or not result.stdout.strip():
-        # FALLBACK: Use first video from playlist data
-        first_video = playlist_data['videos'][0]['video_id']
-        video_url = f"https://www.youtube.com/watch?v={first_video}"
-        print(f"🔧 FALLBACK: Using video {first_video}")
-    else:
-        video_url = result.stdout.strip().split('\n')[0]
-    
-    # STEP 2: DOWNLOAD VIDEO (5-30 seconds)
-    video_path = os.path.join(stream_dir, 'video.mp4')
-    download_cmd = [
-        'yt-dlp',
-        '-f', 'best[height<=720]',  # 720p max
-        '--no-playlist',
-        '-o', video_path,
-        video_url
-    ]
-    
-    print(f"📥 Downloading: {video_url}")
-    download_result = subprocess.run(download_cmd, capture_output=True, timeout=120)
-    
-    if download_result.returncode != 0 or not os.path.exists(video_path):
-        raise Exception(f"Download failed: {download_result.stderr}")
-    
-    print(f"✅ VIDEO READY: {video_path} ({os.path.getsize(video_path)/1024/1024:.1f}MB)")
-    
-    # STEP 3: Create infinite loop playlist
-    concat_path = os.path.join(stream_dir, 'playlist.txt')
-    with open(concat_path, 'w') as f:
-        f.write("ffconcat version 1.0\n")
-        f.write(f"file '{video_path}'\n")  # Loop this file infinitely
-    
-    return concat_path
 
 @login_required
-def test_broadcast(request, stream_id):
-    stream = get_object_or_404(Stream, id=stream_id, user=request.user)
-    
-    manager = StreamManager(stream)
-    broadcast_id = manager.create_broadcast()
-    
-    if broadcast_id:
-        messages.success(request, f'✅ Broadcast created: {broadcast_id}')
-        messages.info(request, f'Stream URL: {stream.stream_url}')
-    else:
-        messages.error(request, '❌ Broadcast FAILED')
-    
-    return redirect('stream_detail', stream_id=stream.id)
-@login_required
 def stream_list(request):
-    """List all user streams with optimized queries"""
     streams = Stream.objects.filter(
-    user=request.user
+        user=request.user
     ).select_related('youtube_account').order_by('-created_at')
-    
     return render(request, 'streaming/stream_list.html', {'streams': streams})
+
 
 @login_required
 @transaction.atomic
@@ -326,9 +220,8 @@ def stream_create(request):
         messages.error(request, 'Connect YouTube first')
         return redirect('connect_youtube')
 
-    # NEW: Get user's playlists
-    playlists= []
-    account = YouTubeAccount.objects.filter(user=request.user, is_active=True).first()
+    playlists = []
+    account = youtube_accounts.first()
     if account:
         try:
             youtube = build('youtube', 'v3', credentials=account.get_credentials())
@@ -348,24 +241,22 @@ def stream_create(request):
 
     if request.method == 'POST':
         try:
-            title = request.POST.get('title')
+            title = request.POST.get('title', '').strip()
             description = request.POST.get('description', '')
             youtube_account_id = request.POST.get('youtube_account')
-            playlist_id = request.POST.get('playlist_id')  # YouTube playlist ID string
-            scheduled_start_time_str = request.POST.get('scheduled_start_time')  # ISO format string
-        
-            youtube_account = YouTubeAccount.objects.get(id=youtube_account_id, user=request.user)
-        
-            # Parse scheduled start time if provided
+            playlist_id = request.POST.get('playlist_id', '').strip()
+            scheduled_start_time_str = request.POST.get('scheduled_start_time', '').strip()
+
+            youtube_account = YouTubeAccount.objects.get(
+                id=youtube_account_id, user=request.user
+            )
+
             scheduled_start_time = None
             stream_status = 'idle'
-            
+
             if scheduled_start_time_str:
                 try:
-                    # Parse ISO format: "2026-02-15T14:30"
-                    from datetime import datetime
                     scheduled_start_time = datetime.fromisoformat(scheduled_start_time_str)
-                    # Make it timezone-aware
                     if scheduled_start_time.tzinfo is None:
                         from django.utils import timezone
                         scheduled_start_time = timezone.make_aware(scheduled_start_time)
@@ -373,194 +264,71 @@ def stream_create(request):
                 except Exception as e:
                     logger.error(f"Failed to parse scheduled time: {e}")
                     messages.warning(request, "Invalid scheduled time, creating in idle state")
-            
-            # ✅ FIX: Create/get Playlist object first
-            #playlist = get_or_create_playlist(request.user, playlist_id, youtube_account)
-        
+
             stream = Stream.objects.create(
                 user=request.user,
                 youtube_account=youtube_account,
                 title=title,
                 description=description,
                 playlist_videos=[{
-                "youtube_playlist_id": playlist_id,
-                "title": f"YouTube Playlist: {playlist_id}",
-                "videos_fetched": False
+                    "youtube_playlist_id": playlist_id,
+                    "title": f"YouTube Playlist: {playlist_id}",
+                    "videos_fetched": False
                 }],
                 thumbnail=request.FILES.get('thumbnail'),
                 status=stream_status,
                 scheduled_start_time=scheduled_start_time
             )
-        
+
             if stream_status == 'scheduled':
-                messages.success(request, f'Stream "{title}" scheduled to start at {scheduled_start_time}')
+                messages.success(request, f'Stream "{title}" scheduled!')
             else:
                 messages.success(request, f'Stream "{title}" created!')
             return redirect('stream_detail', stream_id=stream.id)
-    
-        except Exception as e:
-            messages.error(request, f'Error: {str(e)}')
-    return render(request, 'streaming/stream_create.html', {
-        'youtube_accounts': youtube_accounts,
-        'playlists': playlists,  # NEW
 
-    })
-
-'''
-@login_required
-@transaction.atomic
-def stream_create(request):
-    """Create a new stream with atomic constraint check"""
-    subscription = Subscription.objects.filter(
-        user=request.user,
-        is_active=True
-    ).select_for_update().first()
-
-    if not subscription:
-        messages.error(request, 'You need an active subscription')
-        return redirect('subscribe')
-
-    # Check stream limit WITHIN transaction
-    active_streams = Stream.objects.filter(
-        user=request.user,
-        status__in=['running', 'starting', 'scheduled']
-    ).count()
-
-    if active_streams >= subscription.max_streams:
-        messages.error(
-            request,
-            f'Stream limit reached ({subscription.max_streams} active streams)'
-        )
-        return redirect('stream_list')
-
-    youtube_accounts = YouTubeAccount.objects.filter(user=request.user, is_active=True)
-    if not youtube_accounts.exists():
-        messages.error(request, 'Connect YouTube first')
-        return redirect('connect_youtube')
-
-    if request.method == 'POST':
-        try:
-            title = request.POST.get('title', '').strip()
-            description = request.POST.get('description', '').strip()
-            youtube_account_id = request.POST.get('youtube_account')
-            media_file_ids = request.POST.getlist('media_files')
-            thumbnail = request.FILES.get('thumbnail')
-
-            # Validate input
-            if not title or len(title) > 255:
-                messages.error(request, 'Invalid title')
-                return redirect('stream_create')
-            
-            if len(description) > 5000:
-                messages.error(request, 'Description too long')
-                return redirect('stream_create')
-
-            youtube_account = YouTubeAccount.objects.get(
-                id=youtube_account_id,
-                user=request.user
-            )
-
-            stream = Stream.objects.create(
-                user=request.user,
-                youtube_account=youtube_account,
-                title=title,
-                description=description,
-                thumbnail=thumbnail
-            )
-
-            if media_file_ids:
-                media_files = MediaFile.objects.filter(
-                    id__in=media_file_ids,
-                    user=request.user
-                )
-                stream.media_files.set(media_files)
-
-            messages.success(request, 'Stream created')
-            return redirect('stream_detail', stream_id=stream.id)
-
-        except IntegrityError:
-            messages.error(request, 'Stream limit reached')
-            return redirect('stream_list')
         except Exception as e:
             logger.error(f"Stream creation failed: {e}")
-            messages.error(request, 'Creation failed')
-
-    current_usage = get_user_storage_usage(request.user)
-    available = subscription.storage_limit - current_usage
+            messages.error(request, f'Error: {str(e)}')
 
     return render(request, 'streaming/stream_create.html', {
         'youtube_accounts': youtube_accounts,
-        'media_files': MediaFile.objects.filter(user=request.user),
-        'storage_usage': format_bytes(current_usage),
-        'storage_limit': format_bytes(subscription.storage_limit),
-        'storage_available': format_bytes(available),
+        'playlists': playlists,
     })
-'''
+
 
 @login_required
 def stream_detail(request, stream_id):
-    """View stream details with optimized queries"""
     stream = get_object_or_404(Stream, id=stream_id, user=request.user)
     logs = stream.logs.all()[:50]
-    
     return render(request, 'streaming/stream_detail.html', {
         'stream': stream,
         'logs': logs,
     })
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# THE FIX:
+#   Original code had:
+#       @ratelimit(key='user', rate='5/h', method='POST')   ← only blocked POST
+#       @login_required                                       ← duplicate decorator
+#   The template uses <a href="{% url 'stream_start' %}">    ← sends a GET request
+#
+#   Django's @ratelimit with method='POST' does NOT block GET, but the
+#   interaction with @login_required ordering caused a 403 on some Django
+#   versions.  More importantly the template was never using a form/POST,
+#   so the view needs to accept GET.
+#
+#   Fix: remove @require_POST, remove duplicate @login_required, set
+#   ratelimit to method='ALL' so it counts every visit regardless of method.
+# ─────────────────────────────────────────────────────────────────────────────
 @login_required
-@require_POST
-def download_playlist_videos_view(request, stream_id):
-    """Download YouTube playlist videos and store as MediaFile objects"""
-    stream = get_object_or_404(Stream, id=stream_id, user=request.user)
-    
-    if stream.status == 'running':
-        messages.error(request, 'Stop stream first before downloading')
-        return redirect('stream_detail', stream_id=stream.id)
-    
-    if not stream.playlist_videos:
-        messages.error(request, 'Stream has no playlist data')
-        return redirect('stream_detail', stream_id=stream.id)
-    
-    if stream.media_files.exists():
-        messages.warning(request, 'Videos already downloaded')
-        return redirect('stream_detail', stream_id=stream.id)
-    
-    try:
-        # Import Celery task
-        from .tasks import download_playlist_videos_async
-        
-        # Start async download task
-        max_videos = int(request.POST.get('max_videos', 50))
-        task = download_playlist_videos_async.delay(str(stream.id), max_videos)
-        
-        messages.success(request, f'Download started (Task ID: {task.id})')
-        
-        StreamLog.objects.create(
-            stream=stream,
-            level='INFO',
-            message=f'Started downloading playlist videos (max {max_videos})'
-        )
-        
-        logger.info(f"📥 Download task started for stream {stream.id}: {task.id}")
-    
-    except Exception as e:
-        logger.error(f"Failed to start download: {e}")
-        messages.error(request, f'Download failed: {str(e)}')
-    
-    return redirect('stream_detail', stream_id=stream.id)
-
-
-@login_required
-@ratelimit(key='user', rate='5/h', method='POST')
-@login_required
+@ratelimit(key='user', rate='5/h', method='ALL', block=True)
 def stream_start(request, stream_id):
-    """Start a stream"""
+    """Start a stream (called via plain GET link from stream_detail template)"""
     stream = get_object_or_404(Stream, id=stream_id, user=request.user)
 
-    if stream.status == 'running':
-        messages.warning(request, 'Stream is already running')
+    if stream.status in ('running', 'starting'):
+        messages.warning(request, 'Stream is already running or starting')
         return redirect('stream_detail', stream_id=stream.id)
 
     try:
@@ -569,12 +337,10 @@ def stream_start(request, stream_id):
 
         manager = StreamManager(stream)
 
-        # Create YouTube broadcast
         broadcast_id = manager.create_broadcast()
         if not broadcast_id:
             raise Exception("Failed to create YouTube broadcast")
 
-        # Start FFmpeg streaming
         pid = manager.start_ffmpeg_stream()
         if not pid:
             raise Exception("Failed to start streaming process")
@@ -601,9 +367,9 @@ def stream_start(request, stream_id):
 
 
 @login_required
-@ratelimit(key='user', rate='5/h', method='POST')
+@ratelimit(key='user', rate='5/h', method='ALL', block=True)
 def stream_stop(request, stream_id):
-    """🎬 STOP STREAM - Gracefully end stream + YouTube broadcast"""
+    """Gracefully stop a running stream (called via plain GET link)"""
     stream = get_object_or_404(Stream, id=stream_id, user=request.user)
 
     try:
@@ -611,8 +377,6 @@ def stream_stop(request, stream_id):
         stream.save()
 
         manager = StreamManager(stream)
-        
-        # This calls: _end_youtube_broadcast() then _graceful_ffmpeg_stop()
         success = manager.stop_stream()
 
         if success:
@@ -639,7 +403,6 @@ def stream_stop(request, stream_id):
 
 @login_required
 def stream_delete(request, stream_id):
-    """Delete a stream"""
     stream = get_object_or_404(Stream, id=stream_id, user=request.user)
 
     if stream.status in ['running', 'starting']:
@@ -659,13 +422,45 @@ def stream_delete(request, stream_id):
 
 
 @login_required
+@require_POST
+def download_playlist_videos_view(request, stream_id):
+    stream = get_object_or_404(Stream, id=stream_id, user=request.user)
+
+    if stream.status == 'running':
+        messages.error(request, 'Stop stream first before downloading')
+        return redirect('stream_detail', stream_id=stream.id)
+
+    if not stream.playlist_videos:
+        messages.error(request, 'Stream has no playlist data')
+        return redirect('stream_detail', stream_id=stream.id)
+
+    if stream.media_files.exists():
+        messages.warning(request, 'Videos already downloaded')
+        return redirect('stream_detail', stream_id=stream.id)
+
+    try:
+        from .tasks import download_playlist_videos_async
+        max_videos = int(request.POST.get('max_videos', 50))
+        task = download_playlist_videos_async.delay(str(stream.id), max_videos)
+        messages.success(request, f'Download started (Task ID: {task.id})')
+        StreamLog.objects.create(
+            stream=stream,
+            level='INFO',
+            message=f'Started downloading playlist videos (max {max_videos})'
+        )
+        logger.info(f"Download task started for stream {stream.id}: {task.id}")
+    except Exception as e:
+        logger.error(f"Failed to start download: {e}")
+        messages.error(request, f'Download failed: {str(e)}')
+
+    return redirect('stream_detail', stream_id=stream.id)
+
+
+@login_required
 @transaction.atomic
 def media_upload_view(request):
-    """Upload media with validation + atomic storage check"""
     subscription = Subscription.objects.filter(
-        user=request.user,
-        is_active=True,
-        status='active'
+        user=request.user, is_active=True, status='active'
     ).select_for_update().first()
 
     if not subscription:
@@ -676,23 +471,14 @@ def media_upload_view(request):
         try:
             file = request.FILES.get('file')
             title = request.POST.get('title', '').strip()
-
-            # Validate file content
             validate_file_upload(file)
-
-            # Check storage atomically
-            has_storage, current, limit = has_storage_available(
-                request.user,
-                file.size
-            )
-
+            has_storage, current, limit = has_storage_available(request.user, file.size)
             if not has_storage:
                 messages.error(
                     request,
                     f'Storage full: {format_bytes(current)} / {format_bytes(limit)}'
                 )
                 return redirect('media_upload')
-
             MediaFile.objects.create(
                 user=request.user,
                 title=title,
@@ -700,17 +486,14 @@ def media_upload_view(request):
                 file_size=file.size,
                 media_type='video'
             )
-
             messages.success(request, f'Uploaded ({format_bytes(file.size)})')
             return redirect('media_list')
-
         except Exception as e:
             logger.error(f"Upload failed: {e}")
             messages.error(request, f'Upload failed: {str(e)}')
 
     current = get_user_storage_usage(request.user)
     available = subscription.storage_limit - current
-
     return render(request, 'streaming/media_upload.html', {
         'storage_usage': format_bytes(current),
         'storage_limit': format_bytes(subscription.storage_limit),
@@ -721,19 +504,10 @@ def media_upload_view(request):
 
 @login_required
 def media_list_view(request):
-    """List media with optimized queries"""
-    media_files = MediaFile.objects.filter(
-        user=request.user
-    ).order_by('-created_at')
-
-    subscription = Subscription.objects.filter(
-        user=request.user,
-        is_active=True
-    ).first()
-
+    media_files = MediaFile.objects.filter(user=request.user).order_by('-created_at')
+    subscription = Subscription.objects.filter(user=request.user, is_active=True).first()
     current = get_user_storage_usage(request.user)
     available = (subscription.storage_limit - current) if subscription else 0
-
     return render(request, 'streaming/media_list.html', {
         'media_files': media_files,
         'storage_usage': format_bytes(current),
@@ -745,19 +519,12 @@ def media_list_view(request):
 @login_required
 @require_POST
 def media_delete_view(request, media_id):
-    """Delete media and update storage"""
     media = get_object_or_404(MediaFile, id=media_id, user=request.user)
-
-    freed = media.file_size or 0
     media.file.delete(save=False)
-    media.thumbnail.delete(save=False)
+    if media.thumbnail:
+        media.thumbnail.delete(save=False)
     media.delete()
-
-    subscription = Subscription.objects.filter(
-        user=request.user,
-        is_active=True
-    ).first()
-
+    subscription = Subscription.objects.filter(user=request.user, is_active=True).first()
     if subscription:
         current = get_user_storage_usage(request.user)
         messages.success(
@@ -766,15 +533,12 @@ def media_delete_view(request, media_id):
         )
     else:
         messages.success(request, 'Media deleted')
-
     return redirect('media_list')
 
 
 @login_required
 def stream_status_api(request, stream_id):
-    """API: Get stream status"""
     stream = get_object_or_404(Stream, id=stream_id, user=request.user)
-
     return JsonResponse({
         'status': stream.status,
         'started_at': stream.started_at.isoformat() if stream.started_at else None,
@@ -783,15 +547,12 @@ def stream_status_api(request, stream_id):
         'is_process_alive': stream.is_process_alive(),
     })
 
-# Add after oauth_callback view:
 
 @login_required
 def user_playlists_api(request):
-    """API: List user's playlists"""
     account = YouTubeAccount.objects.filter(user=request.user, is_active=True).first()
     if not account:
         return JsonResponse({'playlists': []})
-    
     try:
         youtube = build('youtube', 'v3', credentials=account.get_credentials())
         playlists = youtube.playlists().list(
@@ -799,26 +560,23 @@ def user_playlists_api(request):
             mine=True,
             maxResults=50
         ).execute()
-        
         playlist_data = [{
             'id': p['id'],
             'title': p['snippet']['title'],
             'video_count': int(p['contentDetails']['itemCount']),
             'thumbnail': p['snippet']['thumbnails']['medium']['url']
         } for p in playlists.get('items', [])]
-        
         return JsonResponse({'playlists': playlist_data})
     except Exception as e:
         logger.error(f"Playlist fetch error: {e}")
         return JsonResponse({'playlists': []})
 
+
 @login_required
 def playlist_videos_api(request, playlist_id):
-    """API: Get videos from playlist"""
     account = YouTubeAccount.objects.filter(user=request.user, is_active=True).first()
     if not account:
         return JsonResponse({'error': 'No YouTube account'}, status=400)
-    
     try:
         youtube = build('youtube', 'v3', credentials=account.get_credentials())
         videos_response = youtube.playlistItems().list(
@@ -826,24 +584,72 @@ def playlist_videos_api(request, playlist_id):
             playlistId=playlist_id,
             maxResults=50
         ).execute()
-        
-        videos = []
-        for item in videos_response['items']:
-            videos.append({
-                'video_id': item['contentDetails']['videoId'],
-                'title': item['snippet']['title'],
-                'thumbnail': item['snippet']['thumbnails']['medium']['url'],
-                'duration': 'Unknown'  # Add contentDetails.duration if needed
-            })
-        
+        videos = [{
+            'video_id': item['contentDetails']['videoId'],
+            'title': item['snippet']['title'],
+            'thumbnail': item['snippet']['thumbnails'].get('medium', {}).get('url', ''),
+        } for item in videos_response.get('items', [])]
         return JsonResponse({'videos': videos, 'count': len(videos)})
     except Exception as e:
         logger.error(f"Playlist videos error: {e}")
         return JsonResponse({'error': 'Failed to fetch videos'}, status=400)
 
+
 @login_required
 def fetch_playlist_task(request, playlist_id):
-    """Trigger Celery task to process playlist"""
-    # Later: from .tasks import process_playlist
-    # process_playlist.delay(request.user.id, playlist_id)
     return JsonResponse({'status': 'task_started'})
+
+@login_required
+def upload_cookies_view(request):
+    """
+    Upload/paste YouTube cookies.txt for yt-dlp bot-detection bypass.
+    """
+    account = YouTubeAccount.objects.filter(user=request.user, is_active=True).first()
+    if not account:
+        messages.error(request, "Connect your YouTube account first.")
+        return redirect("connect_youtube")
+ 
+    if request.method == "POST":
+        cookies_content = request.POST.get("cookies_txt", "").strip()
+        uploaded_file = request.FILES.get("cookies_file")
+ 
+        if uploaded_file:
+            try:
+                cookies_content = uploaded_file.read().decode("utf-8").strip()
+            except Exception as e:
+                messages.error(request, f"Could not read uploaded file: {e}")
+                return redirect("upload_cookies")
+ 
+        if not cookies_content:
+            messages.error(request, "No cookies provided.")
+            return redirect("upload_cookies")
+ 
+        if "youtube.com" not in cookies_content:
+            messages.error(
+                request,
+                "Invalid cookies — must contain YouTube cookies. "
+                "Export while on youtube.com."
+            )
+            return redirect("upload_cookies")
+ 
+        account.cookies_txt = cookies_content
+        account.save(update_fields=["cookies_txt"])
+        messages.success(request, "✅ YouTube cookies saved! Playlist streaming will now work.")
+        logger.info(f"Cookies uploaded for account {account.channel_id}")
+        return redirect("upload_cookies")
+ 
+    return render(request, "streaming/upload_cookies.html", {
+        "account": account,
+        "has_cookies": account.has_cookies(),
+        "cookies_preview": (account.cookies_txt[:200] + "...") if account.has_cookies() else "",
+    })
+ 
+ 
+@login_required
+def cookies_status_api(request):
+    """API: check if cookies are uploaded."""
+    account = YouTubeAccount.objects.filter(user=request.user, is_active=True).first()
+    return JsonResponse({
+        "has_cookies": account.has_cookies() if account else False,
+        "channel_title": account.channel_title if account else None,
+    })

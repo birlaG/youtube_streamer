@@ -16,13 +16,11 @@ gunicorn==21.2.0
 django-celery-beat==2.6.0
 flower==2.0.1
 psutil
-django-storages 
-django-filter
-django-redis 
-boto3 
 django-storages
+django-filter
+django-redis
+boto3
 django-ratelimit
-python-magic
+python-magic==0.4.27
 whitenoise==6.5.0
-python-magic==0.4.27   
 yt-dlp
